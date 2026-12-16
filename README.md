@@ -29,6 +29,10 @@ second-column = "progress"
 4. Whenever the `OPDS` folder is opened, this hook will check if there are any books that haven't been downloaded
 and will fetch them if need be.
 
+On each sync, the hook searches the selected Plato folder and matches existing books by their OPDS entry ID and the
+chosen file format. When a match exists, it sends updated title, author, and year metadata back to Plato without
+downloading the book again. Plato's local reading state is carried through that metadata update.
+
 ## Building
 Build the static ARMv7 binary in the devcontainer:
 ```shell

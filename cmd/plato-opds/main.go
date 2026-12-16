@@ -87,10 +87,30 @@ type link struct {
 }
 
 type event struct {
-	Type    string      `json:"type"`
-	Message string      `json:"message,omitempty"`
-	Enable  *bool       `json:"enable,omitempty"`
-	Info    interface{} `json:"info,omitempty"`
+	Type    string        `json:"type"`
+	Message string        `json:"message,omitempty"`
+	Enable  *bool         `json:"enable,omitempty"`
+	Path    string        `json:"path,omitempty"`
+	Query   string        `json:"query,omitempty"`
+	SortBy  []interface{} `json:"sortBy,omitempty"`
+	Info    interface{}   `json:"info,omitempty"`
+}
+
+type inputLine struct {
+	text string
+	err  error
+}
+
+type searchResponse struct {
+	Type    string            `json:"type"`
+	Results []json.RawMessage `json:"results"`
+}
+
+type localDocument struct {
+	Info       map[string]json.RawMessage
+	Identifier string
+	File       fileInfo
+	ReaderInfo json.RawMessage
 }
 
 type fileInfo struct {
@@ -470,7 +490,23 @@ func acquireLock() (func(), bool, error) {
 	return nil, false, fmt.Errorf("could not acquire sync lock")
 }
 
-func waitForNetwork(ctx context.Context, wifi bool) error {
+func readStdinLines() <-chan inputLine {
+	lines := make(chan inputLine)
+	go func() {
+		defer close(lines)
+		scanner := bufio.NewScanner(os.Stdin)
+		scanner.Buffer(make([]byte, 4096), 4<<20)
+		for scanner.Scan() {
+			lines <- inputLine{text: scanner.Text()}
+		}
+		if err := scanner.Err(); err != nil {
+			lines <- inputLine{err: err}
+		}
+	}()
+	return lines
+}
+
+func waitForNetwork(ctx context.Context, wifi bool, lines <-chan inputLine) error {
 	if !wifi {
 		notify("Establishing a network connection.")
 		enable := true
@@ -480,30 +516,70 @@ func waitForNetwork(ctx context.Context, wifi bool) error {
 	} else {
 		notify("Waiting for the network to come up.")
 	}
-	type lineResult struct {
-		line string
-		err  error
-	}
-	lines := make(chan lineResult, 1)
-	go func() {
-		line, err := bufio.NewReader(os.Stdin).ReadString('\n')
-		lines <- lineResult{line, err}
-	}()
 	select {
 	case <-ctx.Done():
 		trace("signal received while waiting for network")
 		return context.Canceled
 	case result := <-lines:
-		if result.err != nil && !errors.Is(result.err, io.EOF) {
+		if result.err != nil {
 			return result.err
 		}
-		if result.line == "" {
+		if strings.TrimSpace(result.text) == "" {
 			notify("Wi-Fi connection failed or timed out.")
 			return nil
 		}
-		trace(fmt.Sprintf("network input: %s", strings.TrimSpace(result.line)))
+		trace(fmt.Sprintf("network input: %s", strings.TrimSpace(result.text)))
 		notify("Network event received; fetching catalog.")
 		return nil
+	}
+}
+
+func searchLibrary(ctx context.Context, path string, lines <-chan inputLine) ([]localDocument, error) {
+	if err := emit(event{Type: "search", Path: path, Query: "", SortBy: []interface{}{"added", false}}); err != nil {
+		return nil, err
+	}
+	timer := time.NewTimer(10 * time.Second)
+	defer timer.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil, context.Canceled
+		case <-timer.C:
+			return nil, fmt.Errorf("timed out waiting for Plato's library search response")
+		case line, ok := <-lines:
+			if !ok {
+				return nil, fmt.Errorf("Plato closed the hook input before returning library search results")
+			}
+			if line.err != nil {
+				return nil, line.err
+			}
+			var response searchResponse
+			if err := json.Unmarshal([]byte(line.text), &response); err != nil {
+				trace("ignoring non-JSON input while waiting for library search")
+				continue
+			}
+			if response.Type != "search" {
+				trace("ignoring non-search input while waiting for library search: " + response.Type)
+				continue
+			}
+			documents := make([]localDocument, 0, len(response.Results))
+			for _, raw := range response.Results {
+				var fields map[string]json.RawMessage
+				if err := json.Unmarshal(raw, &fields); err != nil {
+					trace("skipping malformed local library search result: " + err.Error())
+					continue
+				}
+				var doc localDocument
+				doc.Info = fields
+				_ = json.Unmarshal(fields["identifier"], &doc.Identifier)
+				_ = json.Unmarshal(fields["file"], &doc.File)
+				doc.ReaderInfo = fields["readerInfo"]
+				if doc.Identifier != "" && doc.File.Path != "" {
+					documents = append(documents, doc)
+				}
+			}
+			return documents, nil
+		}
 	}
 }
 
@@ -545,14 +621,74 @@ func buildDownloads(cfg settings, savePath, instancePath string, entries []entry
 			}
 		}
 		path := filepath.Join(dir, stem+"."+ext)
-		if _, err := os.Stat(path); err == nil {
-			continue
-		} else if !errors.Is(err, os.ErrNotExist) {
-			return nil, err
-		}
 		results = append(results, download{Entry: item, Link: *chosen, Ext: ext, Path: path})
 	}
 	return results, nil
+}
+
+func documentKey(identifier, kind string) string { return identifier + "\x00" + kind }
+
+func localDocumentsByID(documents []localDocument) map[string][]localDocument {
+	indexed := make(map[string][]localDocument, len(documents))
+	for _, doc := range documents {
+		indexed[documentKey(doc.Identifier, doc.File.Kind)] = append(indexed[documentKey(doc.Identifier, doc.File.Kind)], doc)
+	}
+	return indexed
+}
+
+func setStringField(fields map[string]json.RawMessage, key, value string) bool {
+	if value == "" {
+		return false
+	}
+	var current string
+	_ = json.Unmarshal(fields[key], &current)
+	if current == value {
+		return false
+	}
+	encoded, _ := json.Marshal(value)
+	fields[key] = encoded
+	return true
+}
+
+func refreshLocalMetadata(doc localDocument, item entry, libraryPath string) (bool, error) {
+	path := filepath.Join(libraryPath, filepath.FromSlash(doc.File.Path))
+	stat, err := os.Stat(path)
+	if err != nil {
+		return false, err
+	}
+	fields := make(map[string]json.RawMessage, len(doc.Info)+1)
+	for key, value := range doc.Info {
+		fields[key] = value
+	}
+	changed := setStringField(fields, "title", item.Title)
+	authorName := ""
+	if len(item.Authors) > 0 {
+		authorName = item.Authors[0].Name
+	}
+	changed = setStringField(fields, "author", authorName) || changed
+	if published, ok := parsePublished(item.Published); ok {
+		changed = setStringField(fields, "year", published.Format("2006")) || changed
+	}
+	if doc.File.Size != stat.Size() {
+		file := doc.File
+		file.Size = stat.Size()
+		encoded, _ := json.Marshal(file)
+		fields["file"] = encoded
+		changed = true
+	}
+	if !changed {
+		return false, nil
+	}
+	// Plato returns its non-serialized `reader` field as `readerInfo` in search
+	// results. Move it back to `reader` for addDocument so local progress survives.
+	if len(doc.ReaderInfo) > 0 && string(doc.ReaderInfo) != "null" {
+		fields["reader"] = doc.ReaderInfo
+	}
+	delete(fields, "readerInfo")
+	if err := emit(event{Type: "addDocument", Info: fields}); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func readFeedPages(ctx context.Context, clients *serverHTTPClients, instance server, name string) ([]entry, error) {
@@ -648,7 +784,7 @@ func downloadOne(ctx context.Context, clients *serverHTTPClients, base *url.URL,
 	return emit(event{Type: "addDocument", Info: info})
 }
 
-func syncServer(ctx context.Context, clients *serverHTTPClients, cfg settings, libraryPath, savePath, name string, instance server) error {
+func syncServer(ctx context.Context, clients *serverHTTPClients, cfg settings, libraryPath, savePath, name string, instance server, lines <-chan inputLine) error {
 	// Use the optional configured display name for the folder, falling back to
 	// the [servers] table key for compatibility with the original settings.
 	folderName := instance.Name
@@ -661,6 +797,19 @@ func syncServer(ctx context.Context, clients *serverHTTPClients, cfg settings, l
 			return err
 		}
 	}
+	searchPath := savePath
+	if cfg.UseServerNameDirectories {
+		searchPath = instancePath
+	}
+	localDocuments, searchErr := searchLibrary(ctx, searchPath, lines)
+	if searchErr != nil {
+		if errors.Is(searchErr, context.Canceled) {
+			return searchErr
+		}
+		trace(fmt.Sprintf("could not read local Plato metadata for '%s': %v", name, searchErr))
+	} else {
+		trace(fmt.Sprintf("local Plato search returned %d documents for '%s'", len(localDocuments), name))
+	}
 	entries, err := readFeedPages(ctx, clients, instance, name)
 	if err != nil {
 		return err
@@ -670,7 +819,30 @@ func syncServer(ctx context.Context, clients *serverHTTPClients, cfg settings, l
 	if err != nil {
 		return err
 	}
-	trace(fmt.Sprintf("new documents to download: %d", len(results)))
+	indexed := localDocumentsByID(localDocuments)
+	newDownloads := make([]download, 0, len(results))
+	metadataUpdates := 0
+	for _, item := range results {
+		matched := false
+		for _, doc := range indexed[documentKey(item.Entry.ID, item.Ext)] {
+			if _, err := os.Stat(filepath.Join(libraryPath, filepath.FromSlash(doc.File.Path))); err != nil {
+				continue
+			}
+			matched = true
+			updated, err := refreshLocalMetadata(doc, item.Entry, libraryPath)
+			if err != nil {
+				return fmt.Errorf("refresh metadata for '%s': %w", item.Entry.Title, err)
+			}
+			if updated {
+				metadataUpdates++
+			}
+		}
+		if !matched {
+			newDownloads = append(newDownloads, item)
+		}
+	}
+	results = newDownloads
+	trace(fmt.Sprintf("refreshed metadata for %d existing documents; %d new documents to download", metadataUpdates, len(results)))
 	if len(results) > 0 {
 		notify(fmt.Sprintf("Downloading %d books from '%s'", len(results), name))
 	}
@@ -705,7 +877,7 @@ func syncServer(ctx context.Context, clients *serverHTTPClients, cfg settings, l
 	return nil
 }
 
-func runHook(ctx context.Context) error {
+func runHook(ctx context.Context, lines <-chan inputLine) error {
 	args := os.Args
 	trace(fmt.Sprintf("args: %q", args))
 	if len(args) < 5 {
@@ -741,7 +913,7 @@ func runHook(ctx context.Context) error {
 		return nil
 	}
 	if !online {
-		if err := waitForNetwork(ctx, wifi); err != nil {
+		if err := waitForNetwork(ctx, wifi, lines); err != nil {
 			if errors.Is(err, context.Canceled) {
 				return nil
 			}
@@ -763,7 +935,7 @@ func runHook(ctx context.Context) error {
 		if err != nil {
 			return fmt.Errorf("configure TLS for server %q: %w", name, err)
 		}
-		if err := syncServer(ctx, clients, cfg, libraryPath, savePath, name, instance); err != nil {
+		if err := syncServer(ctx, clients, cfg, libraryPath, savePath, name, instance, lines); err != nil {
 			if errors.Is(err, context.Canceled) {
 				break
 			}
@@ -792,7 +964,7 @@ func main() {
 		trace("termination signal received")
 		cancel()
 	}()
-	if err := runHook(ctx); err != nil {
+	if err := runHook(ctx, readStdinLines()); err != nil {
 		message := err.Error()
 		trace("ERROR: " + message)
 		notify("Error: " + message)
