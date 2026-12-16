@@ -39,14 +39,9 @@ Build the static ARMv7 binary in the devcontainer:
 make build
 ```
 
-The result is `target/armv7-unknown-linux-gnueabihf/release/plato-opds`, ready to replace the hook binary. The Go build uses `GOOS=linux GOARCH=arm GOARM=7 CGO_ENABLED=0`, so the binary does not require the Kobo's GLIBC. It combines the device's trust store with embedded Mozilla public roots for HTTPS. The devcontainer installs Go if it is not already present.
+The result is `target/armv7-unknown-linux-gnueabihf/release/plato-opds`, ready to replace the hook binary. The Go build uses `GOOS=linux GOARCH=arm GOARM=7 CGO_ENABLED=0`, so the binary does not require the Kobo's GLIBC. It combines the device's trust store with embedded Mozilla public roots for HTTPS. The devcontainer provides Go 1.19.
 
 For a server using a private CA, add `ca-certificate-file = "certs/server-ca.pem"` to that server's table in `Settings.toml` and place the PEM CA certificate at that path. Relative paths are resolved from `Settings.toml`; the additional CA is applied only to that server. Certificate and hostname verification remain enabled.
-
-The previous Rust implementation remains available with:
-```shell
-make build-rust
-```
 
 ### Debugging in the devcontainer
 You can run the program in the devcontainer without installing it on the reader. It accepts the same four hook arguments, and environment variables let you point it at a local settings file and capture trace/error output:
