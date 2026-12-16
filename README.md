@@ -8,7 +8,9 @@ any new books/documents I add are downloaded automatically.
 
 This project makes no guarantees to be OPDS spec-compliant and your milage may vary.
 
-Pre-built binaries can be found on the [releases](https://github.com/videah/plato-opds/releases) page.
+Pre-built binaries can be found on the [releases](https://github.com/zblach/plato-opds/releases) page. Each build is also
+available as an artifact from the repository's GitHub Actions run. Version tags starting with `v` publish a GitHub
+Release with the binary and its SHA-256 checksum.
 
 ## Usage
 

@@ -16,9 +16,7 @@ build: build-go
 
 build-go:
 	devcontainer exec --workspace-folder . sh -c 'if ! command -v go >/dev/null 2>&1; then apt-get update && apt-get install -y golang-go; fi'
-	devcontainer exec --workspace-folder . gofmt -w cmd/plato-opds/main.go
-	devcontainer exec --workspace-folder . env CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=7 \
-		go build -trimpath -ldflags="-s -w" -o $(GO_OUT) ./cmd/plato-opds
+	devcontainer exec --workspace-folder . sh ./scripts/build-armv7.sh $(GO_OUT)
 	devcontainer exec --workspace-folder . file $(GO_OUT)
 
 build-rust:
