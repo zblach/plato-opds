@@ -1,5 +1,6 @@
 //! Helper functions for interacting with the Plato e-reader software.
 
+use std::io::{self, Write};
 use serde_json::json;
 
 /// Show a notification on the device with the given `message`.
@@ -9,6 +10,7 @@ pub fn show_notification(message: &str) {
         "message": message,
     });
     println!("{event}");
+    let _ = io::stdout().flush();
 }
 
 /// Set the device's Wi-Fi state to `enable`.
@@ -18,6 +20,7 @@ pub fn set_wifi(enable: bool) {
         "enable": enable,
     });
     println!("{event}");
+    let _ = io::stdout().flush();
 }
 
 /// Add a document to the device's library. The `doc` parameter should be a JSON object with the
@@ -30,4 +33,5 @@ pub fn add_document(doc: serde_json::Value) {
         "info": doc,
     });
     println!("{event}");
+    let _ = io::stdout().flush();
 }

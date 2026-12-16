@@ -1,0 +1,5 @@
+{
+  "name": "plato-opds Kobo ARMv7 Builder",
+  "image": "rust:1-bookworm",
+  "postCreateCommand": "apt-get update && apt-get install -y xz-utils curl gcc-arm-linux-gnueabihf qemu-user golang-go && cargo install cargo-zigbuild && rustup target add armv7-unknown-linux-gnueabihf && curl -L https://ziglang.org/download/0.13.0/zig-linux-aarch64-0.13.0.tar.xz | tar -xJ -C /usr/local && ln -s /usr/local/zig-linux-aarch64-0.13.0/zig /usr/local/bin/zig"
+}

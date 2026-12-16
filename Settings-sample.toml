@@ -19,6 +19,11 @@ preferred-file-types = ["application/x-cbz", "application/epub+zip", "applicatio
 [servers]
 tailmaws = { url = "https://books.example.net/opds/new", username = "videah", password = "insert-password-here" }
 
+# If a server uses a private or device-untrusted CA, provide its PEM CA file.
+# Relative paths are resolved from this Settings.toml file and only used for
+# this server. Publicly trusted certificates use the built-in CA roots.
+# tailmaws = { url = "https://books.example.net/opds/new", username = "videah", password = "insert-password-here", ca-certificate-file = "certs/books-ca.pem" }
+
 # When `organize-by-file-type` is true, the following table will be used to give folders a name based on their
 # file type for more easy organization.
 [organization]

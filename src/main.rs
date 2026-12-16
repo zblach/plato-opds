@@ -6,13 +6,14 @@ use std::{
     env,
     fmt::Display,
     fs::{self, File},
-    io,
+    io::{self, Write},
     path::{Path, PathBuf},
     str::FromStr,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
     },
+    time::Duration,
 };
 
 use anyhow::{format_err, Context, Error};
@@ -26,31 +27,100 @@ use crate::opds::{Entry, Feed, Instance, Link};
 
 const SETTINGS_PATH: &str = "Settings.toml";
 
+fn trace(msg: &str) {
+    let trace_path = env::var_os("PLATO_OPDS_TRACE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/mnt/onboard/.adds/plato/opds_trace.log"));
+
+    if let Ok(mut f) = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(trace_path)
+    {
+        let _ = writeln!(f, "[{}] {}", Local::now().format("%H:%M:%S"), msg);
+    } else {
+        eprintln!("[{}] {}", Local::now().format("%H:%M:%S"), msg);
+    }
+}
+
+fn error_log_path() -> PathBuf {
+    env::var_os("PLATO_OPDS_ERROR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/mnt/onboard/.adds/plato/opds_error.txt"))
+}
+
+fn record_error(message: &str) {
+    let path = error_log_path();
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let _ = fs::write(path, message);
+}
+
+fn install_panic_hook() {
+    std::panic::set_hook(Box::new(|info| {
+        let message = format!("PANIC: {}\n{}", info, std::backtrace::Backtrace::force_capture());
+        trace(&message);
+        record_error(&message);
+        eprintln!("{}", message);
+    }));
+}
+
+fn safe_file_stem(identifier: &str) -> Option<String> {
+    let identifier = identifier.strip_prefix("urn:uuid:").unwrap_or(identifier);
+    let stem: String = identifier
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.') {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect();
+
+    (!stem.is_empty()).then_some(stem)
+}
+
+fn document_directory(save_path: &Path, instance_path: &Path, use_server_name: bool) -> PathBuf {
+    if use_server_name {
+        instance_path.to_path_buf()
+    } else {
+        save_path.to_path_buf()
+    }
+}
+
+/// RAII lockfile guard stored in `/tmp` to prevent concurrent sync runs.
+struct SyncLock(PathBuf);
+
+impl SyncLock {
+    fn acquire() -> Option<Self> {
+        let lock_path = PathBuf::from("/tmp/plato-opds.lock");
+        if let Ok(pid_str) = fs::read_to_string(&lock_path) {
+            let pid = pid_str.trim();
+            if !pid.is_empty() && Path::new(&format!("/proc/{}", pid)).exists() {
+                return None;
+            }
+        }
+        fs::write(&lock_path, std::process::id().to_string()).ok()?;
+        Some(SyncLock(lock_path))
+    }
+}
+
+impl Drop for SyncLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
 /// Holds the settings for the application converted from a TOML file.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, rename_all = "kebab-case")]
 struct Settings {
-    /// Mapping of server names to their respective [Instance] settings.
     servers: HashMap<String, Instance>,
-    /// List of preferred file types to download (i.e. application/x-cbz or application/pdf).
     preferred_file_types: Vec<String>,
-    /// Whether files should be placed in a directory named after the server they have been pulled
-    /// from.
     use_server_name_directories: bool,
-    /// Whether files should be placed in directories based on their file type, giving more
-    /// organization in Plato's UI. How these folders should be mapped to a name can be
-    /// configured in the `organization` table.
     organize_by_file_type: bool,
-    /// Mapping of file extensions to directory names. Used when `organize_by_file_type` is true.
-    /// Key's are file extensions and values are the directory names they should be placed in.
-    ///
-    /// ## Example
-    /// ```toml
-    /// [organization]
-    /// epub = "Books"
-    /// cbz = "Manga"
-    /// pdf = "Documents"
-    /// ```
     organization: HashMap<String, String>,
 }
 
@@ -72,16 +142,11 @@ impl Default for Settings {
     }
 }
 
-/// The type of file in a link. Used to easily convert between MIME types and file extensions.
 #[derive(PartialEq, Debug, Clone)]
 enum FileType {
-    /// The file is an EPUB, likely a book.
     Epub,
-    /// The file is a CBZ, likely a comic or manga.
     Cbz,
-    /// The file is a PDF, likely a document.
     Pdf,
-    /// The file is of an unknown type. Contains the MIME type.
     Other(String),
 }
 
@@ -108,7 +173,6 @@ enum LinkType {
     Borrow,
     Buy,
     Subscribe,
-    /// The next page of a paginated feed.
     Next,
     Other(String),
 }
@@ -205,8 +269,6 @@ fn print_sync_notification(server_name: &String, results: &[EntryResult]) {
         server_name
     ));
 
-    // Iterate over each result's file type and count up each instance so we can
-    // display the number of each type of file that's being downloaded.
     results
         .iter()
         .fold(HashMap::new(), |mut map, result| {
@@ -223,8 +285,30 @@ fn print_sync_notification(server_name: &String, results: &[EntryResult]) {
         });
 }
 
+fn sync_progress_message(completed: usize, total: usize) -> String {
+    let total = total.max(1);
+    let completed = completed.min(total);
+    let filled = completed.saturating_mul(10) / total;
+    format!(
+        "OPDS sync [{}{}] {}/{}",
+        "#".repeat(filled),
+        "-".repeat(10 - filled),
+        completed,
+        total
+    )
+}
+
+fn report_sync_progress(completed: usize, total: usize, stride: usize) {
+    if total > 0 && (completed == total || completed % stride == 0) {
+        plato::show_notification(&sync_progress_message(completed, total));
+    }
+}
+
 fn load_and_process_opds() -> Result<(), Error> {
-    let mut args = env::args().skip(1);
+    let raw_args: Vec<String> = env::args().collect();
+    trace(&format!("args: {:?}", raw_args));
+
+    let mut args = raw_args.into_iter().skip(1);
     let library_path = PathBuf::from(
         args.next()
             .ok_or_else(|| format_err!("missing argument: library path"))?,
@@ -241,29 +325,86 @@ fn load_and_process_opds() -> Result<(), Error> {
         .next()
         .ok_or_else(|| format_err!("missing argument: online status"))
         .and_then(|v| v.parse::<bool>().map_err(Into::into))?;
-    let settings: Settings = load_toml::<Settings, _>(SETTINGS_PATH)
-        .with_context(|| format!("can't load settings from {}", SETTINGS_PATH))?;
+
+    let _lock = match SyncLock::acquire() {
+        Some(lock) => {
+            trace("lock acquired");
+            lock
+        }
+        None => {
+            trace("lock already held, exiting");
+            plato::show_notification("OPDS sync is already running.");
+            return Ok(());
+        }
+    };
+
+    let sigterm = Arc::new(AtomicBool::new(false));
+    signal_hook::flag::register(signal_hook::consts::SIGTERM, Arc::clone(&sigterm))?;
+
+    let settings_path = match env::var_os("PLATO_OPDS_SETTINGS") {
+        Some(path) => PathBuf::from(path),
+        None => env::current_exe()?
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join(SETTINGS_PATH),
+    };
+    trace(&format!("loading settings from {}", settings_path.display()));
+
+    let settings: Settings = load_toml::<Settings, _>(&settings_path)
+        .with_context(|| format!("can't load settings from {}", settings_path.display()))?;
+    trace(&format!("settings loaded ({} servers)", settings.servers.len()));
+
+    if settings.servers.is_empty() {
+        trace("no OPDS servers configured");
+        plato::show_notification("No OPDS servers configured.");
+        return Ok(());
+    }
 
     if !online {
+        trace(&format!("not online (wifi={}), waiting on stdin", wifi));
         if !wifi {
             plato::show_notification("Establishing a network connection.");
             plato::set_wifi(true);
         } else {
             plato::show_notification("Waiting for the network to come up.");
         }
-        let mut line = String::new();
-        io::stdin().read_line(&mut line)?;
+        let (line_tx, line_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut line = String::new();
+            let result = io::stdin().read_line(&mut line).map(|bytes| (bytes, line));
+            let _ = line_tx.send(result);
+        });
+
+        let (bytes, line) = loop {
+            if sigterm.load(Ordering::Relaxed) {
+                trace("sigterm received while waiting for network");
+                return Ok(());
+            }
+
+            match line_rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(result) => break result?,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(format_err!("stdin reader stopped unexpectedly"));
+                }
+            }
+        };
+        trace(&format!("stdin read {} bytes: {:?}", bytes, line));
+        if bytes == 0 {
+            plato::show_notification("Wi-Fi connection failed or timed out.");
+            return Ok(());
+        }
+        plato::show_notification("Network event received; fetching catalog.");
     }
 
     if !save_path.exists() {
         fs::create_dir(&save_path)?;
     }
 
-    let client = Client::builder().user_agent("Plato-OPDS/0.1.0").build()?;
-    let sigterm = Arc::new(AtomicBool::new(false));
-    signal_hook::flag::register(signal_hook::consts::SIGTERM, Arc::clone(&sigterm))?;
-
-    // Create directory for each instance name in the save path.
+    let client = Client::builder()
+        .user_agent("Plato-OPDS/0.1.0")
+        .timeout(Duration::from_secs(15))
+        .build()?;
     if settings.use_server_name_directories {
         for name in settings.servers.keys() {
             let instance_path = save_path.join(name);
@@ -275,6 +416,7 @@ fn load_and_process_opds() -> Result<(), Error> {
 
     for (name, instance) in &settings.servers {
         if sigterm.load(Ordering::Relaxed) {
+            trace("sigterm received");
             break;
         }
 
@@ -282,41 +424,53 @@ fn load_and_process_opds() -> Result<(), Error> {
         let username = &instance.username.clone().unwrap_or("admin".to_string());
         let password = instance.password.as_ref();
 
+        let mut page = 1;
+        trace(&format!("fetching '{}' page 1: {}", name, instance.url));
+        plato::show_notification(&format!("Fetching '{}' catalog page {}...", name, page));
+
         let response = client
             .get(&instance.url)
             .basic_auth(username, password)
-            .send()?;
+            .send()?
+            .error_for_status()?;
+        trace(&format!("page 1 status: {}", response.status()));
 
         let xml = response.text()?;
+        trace(&format!("page 1 bytes: {}", xml.len()));
         let mut feed = quick_xml::de::from_str::<Feed>(&xml)?;
+        trace(&format!("page 1 parsed {} entries", feed.entries.len()));
 
-        // Check if a `next` link exists, if so the catalog is paginated, and we need to crawl until
-        // it doesn't exist.
         while let Some(next_link) = feed
             .links
             .iter()
             .find(|link| link.rel == Some(LinkType::Next))
         {
-            // If the next link is relative, we need to attach it to the instance url.
-            let url_string = next_link.href.clone().expect("Paginated link is empty");
-            let url = match url_string.starts_with('/') {
-                true => {
-                    let url = Url::parse(&instance.url)?;
-                    let host = url.host_str().expect("No host in instance url");
-                    let new_url = format!("{}://{}{}", url.scheme(), host, url_string);
+            if sigterm.load(Ordering::Relaxed) {
+                break;
+            }
 
-                    Url::parse(&new_url).expect("Can't parse paginated url")
-                }
-                false => Url::parse(&url_string).expect("Can't parse paginated url"),
-            };
+            page += 1;
+            plato::show_notification(&format!("Fetching '{}' catalog page {}...", name, page));
 
-            let response = client.get(url).basic_auth(username, password).send()?;
+            let url_string = next_link.href.as_deref().ok_or_else(|| {
+                format_err!("paginated link is missing href")
+            })?;
+            let url = Url::parse(&instance.url)?.join(url_string)?;
 
+            trace(&format!("fetching page {}: {}", page, url));
+            let response = client
+                .get(url)
+                .basic_auth(username, password)
+                .send()?
+                .error_for_status()?;
             let xml = response.text()?;
             let next_feed = quick_xml::de::from_str::<Feed>(&xml)?;
+            trace(&format!("page {} parsed {} entries", page, next_feed.entries.len()));
             feed.entries.extend(next_feed.entries);
             feed.links = next_feed.links;
         }
+
+        trace(&format!("total entries collected: {}", feed.entries.len()));
 
         let results: Vec<EntryResult> = feed
             .entries
@@ -334,8 +488,7 @@ fn load_and_process_opds() -> Result<(), Error> {
                     })
                     .ok_or_else(|| format_err!("no acquisition link found"));
 
-                // Strip 'urn:uuid:' prefix.
-                let uuid = entry.id.strip_prefix("urn:uuid:")?;
+                let file_stem = safe_file_stem(&entry.id)?;
 
                 if let Err(err) = link {
                     plato::show_notification(&format!(
@@ -345,29 +498,17 @@ fn load_and_process_opds() -> Result<(), Error> {
                     return None;
                 }
 
-                // Get the file type of the link.
                 let file_type_string = link.as_ref().ok()?.file_type.clone()?;
                 let file_type = FileType::from_str(&file_type_string).ok()?;
                 let file_extension = FileExtension::from(&file_type);
-                let file_name = format!("{}.{}", uuid, file_extension.to_string());
+                let file_name = format!("{}.{}", file_stem, file_extension.to_string());
 
-                // If the 'user_server_name_directories' setting is true, we set the file
-                // path to a directory named after the server name. Otherwise, we stick it in
-                // the root of the save path.
-                println!(
-                    "use_server_name_directories: {:?}",
-                    settings.use_server_name_directories
+                let mut doc_path = document_directory(
+                    &save_path,
+                    &instance_path,
+                    settings.use_server_name_directories,
                 );
-                let mut doc_path = if settings.use_server_name_directories {
-                    save_path.clone()
-                } else {
-                    instance_path.clone()
-                };
 
-                // If the 'organize-by-file-type' setting is true, we set the file path
-                // to include a folder mapped from the file extension to a value set in
-                // 'organization'. If there's no value for the extension, we just
-                // use the root of the save path.
                 doc_path = if settings.organize_by_file_type {
                     let extension = file_extension.to_string();
 
@@ -400,38 +541,49 @@ fn load_and_process_opds() -> Result<(), Error> {
             })
             .collect();
 
+        trace(&format!("new documents to download: {}", results.len()));
         print_sync_notification(name, &results);
         let is_empty = results.is_empty();
+        let total = results.len();
+        let progress_stride = total.saturating_add(9) / 10;
 
-        for result in results {
+        if total > 0 {
+            plato::show_notification(&sync_progress_message(0, total));
+        }
+
+        for (index, result) in results.into_iter().enumerate() {
             if sigterm.load(Ordering::Relaxed) {
                 break;
             }
 
             let doc_path = result.save_path;
             if doc_path.exists() {
+                report_sync_progress(index + 1, total, progress_stride);
                 continue;
             }
 
-            let mut file = File::create(&doc_path)?;
-            let mut url = Url::parse(&instance.url)?;
-            url.set_path(&result.link.href.ok_or(format_err!(
+            let href = result.link.href.as_deref().ok_or(format_err!(
                 "no href found for link in '{}'",
                 result.entry.title
-            ))?);
+            ))?;
+            let url = Url::parse(&instance.url)?.join(href)?;
+            let mut file = File::create(&doc_path)?;
 
             let response = client
                 .get(url)
                 .basic_auth(username, password)
                 .send()
+                .and_then(|response| response.error_for_status())
                 .and_then(|mut response| response.copy_to(&mut file));
 
             if let Err(err) = response {
+                trace(&format!("download error '{}': {:#}", result.entry.title, err));
                 plato::show_notification(&format!(
                     "Error downloading '{}': {:#}.",
                     result.entry.title, err
                 ));
                 fs::remove_file(doc_path).ok();
+                report_sync_progress(index + 1, total, progress_stride);
                 continue;
             }
 
@@ -442,7 +594,6 @@ fn load_and_process_opds() -> Result<(), Error> {
                     "size": file.metadata().ok().map_or(0, |m| m.len()),
                 });
 
-                // If there's an author, get the first one. Otherwise, use 'Unknown Author'.
                 let author = result
                     .entry
                     .authors
@@ -456,7 +607,6 @@ fn load_and_process_opds() -> Result<(), Error> {
                     None => "".to_string(),
                 };
 
-                // Get the current time.
                 let updated_at = Utc::now();
 
                 let mut read_state = json!({
@@ -487,10 +637,15 @@ fn load_and_process_opds() -> Result<(), Error> {
 
                 plato::add_document(info);
             }
+
+            report_sync_progress(index + 1, total, progress_stride);
         }
 
+        trace("sync loop complete");
         if !is_empty {
             plato::show_notification(&format!("Finished syncing with '{}'", name));
+        } else {
+            plato::show_notification(&format!("No new documents found on '{}'", name));
         }
     }
 
@@ -498,14 +653,18 @@ fn load_and_process_opds() -> Result<(), Error> {
 }
 
 fn main() -> Result<(), Error> {
-    log_panics::init();
+    trace("=== plato-opds started ===");
+    install_panic_hook();
+    plato::show_notification("OPDS sync started.");
     if let Err(err) = load_and_process_opds() {
+        trace(&format!("ERROR: {:#}", err));
         eprintln!("Error: {:#}", err);
         plato::show_notification(&format!("Error: {err}"));
-        fs::write("opds_error.txt", format!("{:#}", err)).ok();
+        record_error(&format!("{:#}", err));
         return Err(err);
     }
 
+    trace("=== plato-opds finished ===");
     Ok(())
 }
 
@@ -518,4 +677,58 @@ where
     toml::from_str(&s)
         .with_context(|| format!("can't parse TOML content from {}", path.as_ref().display()))
         .map_err(Into::into)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bookorbit_identifiers_make_safe_file_names() {
+        assert_eq!(
+            safe_file_stem("urn:bookorbit:book:1001").as_deref(),
+            Some("urn_bookorbit_book_1001")
+        );
+        assert_eq!(
+            safe_file_stem("urn:uuid:550e8400-e29b-41d4-a716-446655440000").as_deref(),
+            Some("550e8400-e29b-41d4-a716-446655440000")
+        );
+        assert_eq!(safe_file_stem("../"), Some(".._".to_string()));
+    }
+
+    #[test]
+    fn relative_download_url_preserves_query() {
+        let base = Url::parse("https://catalog.example/api/v1/opds/catalog?page=1").unwrap();
+        let resolved = base
+            .join("/api/v1/opds/1001/download?fileId=1828&variant=audioless_epub")
+            .unwrap();
+
+        assert_eq!(resolved.path(), "/api/v1/opds/1001/download");
+        assert_eq!(
+            resolved.query(),
+            Some("fileId=1828&variant=audioless_epub")
+        );
+    }
+
+    #[test]
+    fn sync_progress_uses_dynamic_counts() {
+        assert_eq!(sync_progress_message(0, 38), "OPDS sync [----------] 0/38");
+        assert_eq!(sync_progress_message(19, 38), "OPDS sync [#####-----] 19/38");
+        assert_eq!(sync_progress_message(38, 38), "OPDS sync [##########] 38/38");
+    }
+
+    #[test]
+    fn server_directory_setting_selects_expected_download_path() {
+        let save_path = Path::new("/library/.opds");
+        let instance_path = save_path.join("enyo");
+
+        assert_eq!(
+            document_directory(save_path, &instance_path, false),
+            save_path
+        );
+        assert_eq!(
+            document_directory(save_path, &instance_path, true),
+            instance_path
+        );
+    }
 }
